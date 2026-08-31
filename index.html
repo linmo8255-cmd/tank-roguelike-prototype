@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>坦克世界 · 轻量可玩版</title>
+  <title>坦克世界 · 轻量可玩版（含难度选择）</title>
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <style>
     html,body{height:100%;margin:0;background:#111;color:#ddd;font-family:Arial,Helvetica,sans-serif}
@@ -10,222 +10,132 @@
     #overlay{position:absolute;left:8px;top:8px;color:#fff;z-index:2}
     #overlay div{margin:6px 0}
     #hint{font-size:13px;color:#bbb}
+    /* difficulty modal */
+    #diffModal{position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.6);z-index:100}
+    .diffBox{background:#1a1a1a;padding:18px;border-radius:8px;border:1px solid #333;color:#fff;text-align:center;width:360px}
+    .diffBtn{display:inline-block;margin:8px;padding:10px 14px;border-radius:6px;background:#2a6;color:#001;cursor:pointer;border:0;font-weight:bold}
+    .diffBtn.secondary{background:#666;color:#fff}
+    #diffLabel{margin-bottom:8px;color:#ffd}
+    #difficultyHUD{position:absolute;right:8px;top:8px;background:rgba(0,0,0,0.5);padding:8px;border-radius:6px;border:1px solid #333;cursor:pointer}
   </style>
 </head>
 <body>
   <canvas id="game"></canvas>
+
   <div id="overlay">
     <div><strong>坦克世界 · 轻量可玩版</strong></div>
     <div id="controls">移动：W A S D 或 箭头 · 开火：空格 或 鼠标左键（冷却 2 秒）</div>
     <div id="hint">已去掉复杂系统和音乐以加快启动；直接打开即可运行。</div>
   </div>
 
+  <div id="difficultyHUD" title="点击切换难度">难度: <span id="curDiff">普通</span></div>
+
+  <div id="diffModal">
+    <div class="diffBox">
+      <div id="diffLabel"><h3 style="margin:6px 0">请选择难度</h3></div>
+      <div style="margin-bottom:6px;color:#ccc">不同难度会影响敌人数量、射速与速度。</div>
+      <div>
+        <button class="diffBtn" data-diff="easy">简单</button>
+        <button class="diffBtn" data-diff="normal">普通</button>
+        <button class="diffBtn" data-diff="hard">困难</button>
+      </div>
+      <div style="margin-top:12px;color:#bbb;font-size:13px">也可在游戏内点击右上角的难度标签切换并立即应用。</div>
+    </div>
+  </div>
+
 <script>
-// 轻量版：无外部库，纯 Canvas，旨在快速进入并直接可玩
+// 轻量版：纯 Canvas，新增难度选择（Easy/Normal/Hard）
 (function(){
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
   let W = canvas.width = window.innerWidth;
   let H = canvas.height = window.innerHeight;
 
-  window.addEventListener('resize', ()=>{
-    W = canvas.width = window.innerWidth;
-    H = canvas.height = window.innerHeight;
+  window.addEventListener('resize', ()=>{ W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; });
+
+  // Difficulty settings
+  const difficultySettings = {
+    easy:   { enemyCountRange:[1,1], enemySpeedMult:0.7, enemyFireMult:1.4, playerFireRate:-400 },
+    normal: { enemyCountRange:[1,2], enemySpeedMult:1.0, enemyFireMult:1.0, playerFireRate:0 },
+    hard:   { enemyCountRange:[2,3], enemySpeedMult:1.4, enemyFireMult:0.75, playerFireRate:200 }
+  };
+  let difficulty = 'normal'; // default
+
+  const diffModal = document.getElementById('diffModal');
+  const curDiffEl = document.getElementById('curDiff');
+  const diffBtns = Array.from(document.querySelectorAll('.diffBtn'));
+  diffBtns.forEach(b=>{ b.addEventListener('click', ()=>{ setDifficulty(b.dataset.diff); diffModal.style.display='none'; startIfNeeded(); }); });
+
+  const difficultyHUD = document.getElementById('difficultyHUD');
+  difficultyHUD.addEventListener('click', ()=>{ // cycle difficulties
+    const order = ['easy','normal','hard'];
+    let idx = order.indexOf(difficulty);
+    idx = (idx+1)%order.length; setDifficulty(order[idx]); applyDifficulty();
   });
 
-  // Game state
-  const player = {
-    x: W/2, y: H - 120, r: 18,
-    angle: -Math.PI/2,
-    speed: 180, // px/s
-    lastFire: -999999,
-    fireRate: 2000, // ms
-    color: '#6f6'
-  };
+  function setDifficulty(d){ difficulty = d; curDiffEl.textContent = diffName(d); }
+  function diffName(d){ return d==='easy'?'简单':d==='hard'?'困难':'普通'; }
 
-  const bullets = []; // {x,y,vx,vy,from:'player'|'enemy', life}
-  const obstacles = [];
-  const enemies = [];
+  // Game state
+  const player = { x: W/2, y: H - 120, r: 18, angle: -Math.PI/2, speed: 180, lastFire: -999999, fireRate: 2000, color: '#6f6' };
+  const bullets = []; const obstacles = []; const enemies = [];
 
   // Input
-  const keys = {};
-  window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()]=true; if(e.key===' '){ e.preventDefault(); } });
+  const keys = {}; window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()]=true; if(e.key===' '){ e.preventDefault(); } });
   window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()]=false; });
-
   let pointer = { x: W/2, y: H/2, down: false };
   canvas.addEventListener('mousemove', e=>{ pointer.x = e.clientX; pointer.y = e.clientY; });
   canvas.addEventListener('mousedown', e=>{ if(e.button===0) pointer.down = true; });
   window.addEventListener('mouseup', e=>{ if(e.button===0) pointer.down = false; });
 
-  // Simple utilities
   function now(){ return performance.now(); }
   function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
 
-  // World generation: few obstacles for speed
-  function genObstacles(){
-    obstacles.length = 0;
-    const count = 3 + Math.floor(Math.random()*3); // 3-5
-    for(let i=0;i<count;i++){
-      const w = 80 + Math.random()*160;
-      const h = 60 + Math.random()*120;
-      const x = 60 + Math.random()*(W-120-w);
-      const y = 80 + Math.random()*(H-220-h);
-      obstacles.push({x,y,w,h});
-    }
+  function genObstacles(){ obstacles.length = 0; const count = 2 + Math.floor(Math.random()*2); for(let i=0;i<count;i++){ const w = 80 + Math.random()*120; const h = 60 + Math.random()*80; const x = 60 + Math.random()*(W-120-w); const y = 80 + Math.random()*(H-220-h); obstacles.push({x,y,w,h}); } }
+
+  function spawnEnemies(){ enemies.length = 0; const cfg = difficultySettings[difficulty]; const min = cfg.enemyCountRange[0]; const max = cfg.enemyCountRange[1]; const count = min + Math.floor(Math.random()*(max-min+1)); for(let i=0;i<count;i++){ const ex = 60 + Math.random()*(W-120); const ey = 60 + Math.random()*(H/2); const baseSpeed = (Math.random()*80+40) * cfg.enemySpeedMult; enemies.push({ x:ex, y:ey, r:16, vx:(Math.random()*2-1)*baseSpeed, vy:(Math.random()*2-1)*baseSpeed, lastFire:0, fireRate: (1800 + Math.random()*1200)*cfg.enemyFireMult, color:'#f66' }); } }
+
+  function applyDifficulty(){ // adjust player fireRate slightly
+    const adjust = difficultySettings[difficulty].playerFireRate||0; player.fireRate = Math.max(500, 2000 - adjust); curDiffEl.textContent = diffName(difficulty); }
+
+  function reset(){ player.x = W/2; player.y = H-120; player.lastFire = -999999; bullets.length=0; genObstacles(); spawnEnemies(); updateHUD(); }
+
+  function rectIntersectsCircle(rx,ry,rw,rh,cx,cy,cr){ const nearestX = clamp(cx, rx, rx+rw); const nearestY = clamp(cy, ry, ry+rh); const dx = cx - nearestX; const dy = cy - nearestY; return (dx*dx + dy*dy) < (cr*cr); }
+  function circleCollide(a,b){ const dx = a.x-b.x; const dy = a.y-b.y; const r = (a.r||0)+(b.r||0); return dx*dx + dy*dy <= r*r; }
+
+  function fire(x,y,angle,from){ const speed = (from==='player')?480:360; bullets.push({ x:x + Math.cos(angle)*(player.r+6), y:y + Math.sin(angle)*(player.r+6), vx:Math.cos(angle)*speed, vy:Math.sin(angle)*speed, life:2000, from }); }
+
+  // HUD update function
+  function updateHUD(){ /* update difficulty display (already handled) */ }
+
+  // Main loop
+  let lastT = now(); function loop(){ const t = now(); const dt = Math.min(50, t - lastT)/1000; update(dt*1000); draw(); lastT = t; requestAnimationFrame(loop); }
+
+  function update(dtMs){ const dt = dtMs/1000; let mx=0,my=0; if(keys['w']||keys['arrowup']) my=-1; if(keys['s']||keys['arrowdown']) my=1; if(keys['a']||keys['arrowleft']) mx=-1; if(keys['d']||keys['arrowright']) mx=1; const mag = Math.hypot(mx,my) || 1; player.x += (mx/mag) * player.speed * dt; player.y += (my/mag) * player.speed * dt; player.x = clamp(player.x, 20, W-20); player.y = clamp(player.y, 20, H-20); const ang = Math.atan2(pointer.y - player.y, pointer.x - player.x); player.angle = ang; const nowMs = performance.now(); if((keys[' '] || pointer.down) && (nowMs - player.lastFire >= player.fireRate)){ fire(player.x, player.y, player.angle, 'player'); player.lastFire = nowMs; }
+
+    for(let i=bullets.length-1;i>=0;i--){ const b = bullets[i]; b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dtMs; if(b.x < -50 || b.x > W+50 || b.y < -50 || b.y > H+50 || b.life <= 0){ bullets.splice(i,1); continue; } let hit=false; for(const ob of obstacles){ if(rectIntersectsCircle(ob.x,ob.y,ob.w,ob.h,b.x,b.y,4)){ hit=true; break; } } if(hit){ bullets.splice(i,1); continue; } if(b.from==='player'){ for(let j=enemies.length-1;j>=0;j--){ const e = enemies[j]; if((b.x-e.x)*(b.x-e.x)+(b.y-e.y)*(b.y-e.y) <= (e.r+4)*(e.r+4)){ enemies.splice(j,1); bullets.splice(i,1); hit=true; break; } } } else { if((b.x-player.x)*(b.x-player.x)+(b.y-player.y)*(b.y-player.y) <= (player.r+4)*(player.r+4)){ reset(); return; } } }
+
+    for(const e of enemies){ e.x += e.vx * dt; e.y += e.vy * dt; if(e.x < 20 || e.x > W-20) e.vx *= -1; if(e.y < 20 || e.y > H-200) e.vy *= -1; for(const ob of obstacles){ if(rectIntersectsCircle(ob.x,ob.y,ob.w,ob.h,e.x,e.y,e.r)){ e.vx *= -1; e.vy *= -1; e.x += e.vx*dt; e.y += e.vy*dt; } } if(now() - (e.lastFire||0) > e.fireRate){ const a = Math.atan2(player.y - e.y, player.x - e.x); fire(e.x,e.y,a,'enemy'); e.lastFire = now(); } }
+
+    if(enemies.length === 0){ spawnEnemies(); }
   }
 
-  // Enemies: very few, simple behavior
-  function spawnEnemies(){
-    enemies.length = 0;
-    const count = 1 + Math.floor(Math.random()*2); // 1-2
-    for(let i=0;i<count;i++){
-      const ex = 60 + Math.random()*(W-120);
-      const ey = 60 + Math.random()*(H/2);
-      enemies.push({ x:ex, y:ey, r:16, vx:(Math.random()*80-40), vy:(Math.random()*80-40), lastFire:0, fireRate:1800 + Math.random()*1200, color:'#f66' });
-    }
-  }
+  function draw(){ ctx.clearRect(0,0,W,H); ctx.fillStyle = '#222'; ctx.fillRect(0,0,W,H); ctx.fillStyle = '#555'; for(const ob of obstacles){ ctx.fillRect(ob.x, ob.y, ob.w, ob.h); } ctx.save(); ctx.translate(player.x, player.y); ctx.rotate(player.angle); ctx.fillStyle = player.color; ctx.fillRect(-player.r, -player.r/1.2, player.r*2, player.r*1.6); ctx.fillStyle = '#2a2'; ctx.fillRect(player.r*0.2, -5, player.r+8, 10); ctx.restore(); for(const e of enemies){ ctx.save(); ctx.translate(e.x,e.y); ctx.fillStyle=e.color; ctx.beginPath(); ctx.arc(0,0,e.r,0,Math.PI*2); ctx.fill(); ctx.restore(); } for(const b of bullets){ ctx.fillStyle = (b.from==='player')? '#ffdb5c' : '#ff8c66'; ctx.beginPath(); ctx.arc(b.x,b.y,4,0,Math.PI*2); ctx.fill(); } ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(10,H-60,260,48); ctx.fillStyle = '#fff'; ctx.font = '14px Arial'; const cd = Math.max(0, (player.fireRate - (now()-player.lastFire))/1000); ctx.fillText('冷却：2s（或空格/鼠标）', 18, H-38); ctx.fillStyle = cd>0 ? '#f88' : '#8f8'; ctx.fillText('剩余：' + cd.toFixed(1) + 's', 18, H-20); ctx.fillStyle = '#fff'; ctx.font='12px Arial'; ctx.fillText('难度: ' + diffName(difficulty) + '（点击右上切换）', W-220, 20); }
 
-  function reset(){
-    player.x = W/2; player.y = H-120; player.lastFire = -999999; bullets.length=0;
-    genObstacles(); spawnEnemies();
-  }
+  // Start after difficulty chosen
+  function startIfNeeded(){ applyDifficulty(); reset(); lastT = now(); requestAnimationFrame(loop); }
 
-  // Collision helpers
-  function rectIntersectsCircle(rx,ry,rw,rh,cx,cy,cr){
-    const nearestX = clamp(cx, rx, rx+rw);
-    const nearestY = clamp(cy, ry, ry+rh);
-    const dx = cx - nearestX; const dy = cy - nearestY;
-    return (dx*dx + dy*dy) < (cr*cr);
-  }
+  // If modal hidden by other means, ensure we start
+  document.addEventListener('visibilitychange', ()=>{});
 
-  function circleCollide(a,b){
-    const dx = a.x-b.x; const dy = a.y-b.y; const r = (a.r||0)+(b.r||0);
-    return dx*dx + dy*dy <= r*r;
-  }
+  // If user closed modal by clicking outside, default normal
+  diffModal.addEventListener('click', (e)=>{ if(e.target===diffModal){ diffModal.style.display='none'; startIfNeeded(); } });
 
-  // Fire bullet
-  function fire(x,y,angle,from){
-    const speed = (from==='player')?480:360;
-    bullets.push({ x:x + Math.cos(angle)*(player.r+6), y:y + Math.sin(angle)*(player.r+6), vx:Math.cos(angle)*speed, vy:Math.sin(angle)*speed, life:2000, from });
-  }
+  // Initialize UI text
+  curDiffEl.textContent = diffName(difficulty);
 
-  // Update & draw
-  let lastT = now();
-  function loop(){
-    const t = now();
-    const dt = Math.min(50, t - lastT)/1000; // seconds, cap to avoid big steps
-    update(dt*1000);
-    draw();
-    lastT = t;
-    requestAnimationFrame(loop);
-  }
-
-  function update(dtMs){
-    const dt = dtMs/1000; // seconds
-    // Player input
-    let mx=0,my=0;
-    if(keys['w']||keys['arrowup']) my=-1;
-    if(keys['s']||keys['arrowdown']) my=1;
-    if(keys['a']||keys['arrowleft']) mx=-1;
-    if(keys['d']||keys['arrowright']) mx=1;
-    const mag = Math.hypot(mx,my) || 1;
-    player.x += (mx/mag) * player.speed * dt;
-    player.y += (my/mag) * player.speed * dt;
-    player.x = clamp(player.x, 20, W-20);
-    player.y = clamp(player.y, 20, H-20);
-
-    // Aim to pointer
-    const ang = Math.atan2(pointer.y - player.y, pointer.x - player.x);
-    player.angle = ang;
-
-    // Fire (space or mouse)
-    const nowMs = performance.now();
-    if((keys[' '] || pointer.down) && (nowMs - player.lastFire >= player.fireRate)){
-      fire(player.x, player.y, player.angle, 'player');
-      player.lastFire = nowMs;
-    }
-
-    // Update bullets
-    for(let i=bullets.length-1;i>=0;i--){
-      const b = bullets[i];
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      b.life -= dtMs;
-      // world bounds
-      if(b.x < -50 || b.x > W+50 || b.y < -50 || b.y > H+50 || b.life <= 0){ bullets.splice(i,1); continue; }
-      // hit obstacle -> destroy
-      let hit=false;
-      for(const ob of obstacles){ if(rectIntersectsCircle(ob.x,ob.y,ob.w,ob.h,b.x,b.y,4)){ hit=true; break; } }
-      if(hit){ bullets.splice(i,1); continue; }
-      // hit enemy or player
-      if(b.from==='player'){
-        for(let j=enemies.length-1;j>=0;j--){ const e = enemies[j]; if((b.x-e.x)*(b.x-e.x)+(b.y-e.y)*(b.y-e.y) <= (e.r+4)*(e.r+4)){ enemies.splice(j,1); bullets.splice(i,1); hit=true; break; } }
-      } else {
-        // enemy bullet -> hit player
-        if((b.x-player.x)*(b.x-player.x)+(b.y-player.y)*(b.y-player.y) <= (player.r+4)*(player.r+4)){
-          // player hit -> immediate reset to keep simple
-          reset();
-          return;
-        }
-      }
-    }
-
-    // Update enemies: simple movement & occasional fire
-    for(const e of enemies){
-      // move
-      e.x += e.vx * dt; e.y += e.vy * dt;
-      if(e.x < 20 || e.x > W-20) e.vx *= -1;
-      if(e.y < 20 || e.y > H-200) e.vy *= -1;
-      // avoid obstacles simply by bouncing
-      for(const ob of obstacles){ if(rectIntersectsCircle(ob.x,ob.y,ob.w,ob.h,e.x,e.y,e.r)){ e.vx *= -1; e.vy *= -1; e.x += e.vx*dt; e.y += e.vy*dt; } }
-      // shoot at player occasionally
-      if(now() - (e.lastFire||0) > e.fireRate){ const a = Math.atan2(player.y - e.y, player.x - e.x); fire(e.x,e.y,a,'enemy'); e.lastFire = now(); }
-    }
-
-    // If all enemies cleared -> next small wave (keep game continuous)
-    if(enemies.length === 0){ // generate few new enemies quickly
-      spawnEnemies();
-    }
-  }
-
-  function draw(){
-    ctx.clearRect(0,0,W,H);
-    // background
-    ctx.fillStyle = '#222'; ctx.fillRect(0,0,W,H);
-
-    // obstacles
-    ctx.fillStyle = '#555';
-    for(const ob of obstacles){ ctx.fillRect(ob.x, ob.y, ob.w, ob.h); }
-
-    // player
-    ctx.save();
-    ctx.translate(player.x, player.y);
-    ctx.rotate(player.angle);
-    // body
-    ctx.fillStyle = player.color; ctx.fillRect(-player.r, -player.r/1.2, player.r*2, player.r*1.6);
-    // barrel
-    ctx.fillStyle = '#2a2'; ctx.fillRect(player.r*0.2, -5, player.r+8, 10);
-    ctx.restore();
-
-    // enemies
-    for(const e of enemies){
-      ctx.save(); ctx.translate(e.x,e.y); ctx.fillStyle=e.color; ctx.beginPath(); ctx.arc(0,0,e.r,0,Math.PI*2); ctx.fill(); ctx.restore();
-    }
-
-    // bullets
-    for(const b of bullets){ ctx.fillStyle = (b.from==='player')? '#ffdb5c' : '#ff8c66'; ctx.beginPath(); ctx.arc(b.x,b.y,4,0,Math.PI*2); ctx.fill(); }
-
-    // HUD: cooldown
-    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(10,H-60,220,44);
-    ctx.fillStyle = '#fff'; ctx.font = '14px Arial'; ctx.fillText('冷却：2s（或空格/鼠标）', 18, H-38);
-    const cd = Math.max(0, (player.fireRate - (now()-player.lastFire))/1000);
-    ctx.fillStyle = cd>0 ? '#f88' : '#8f8'; ctx.fillText('剩余：' + cd.toFixed(1) + 's', 18, H-20);
-  }
-
-  // start
-  reset();
-  lastT = now();
-  requestAnimationFrame(loop);
+  // Expose quick keys: 1-easy,2-normal,3-hard
+  window.addEventListener('keydown', e=>{ if(e.key==='1'){ setDifficulty('easy'); applyDifficulty(); } if(e.key==='2'){ setDifficulty('normal'); applyDifficulty(); } if(e.key==='3'){ setDifficulty('hard'); applyDifficulty(); } });
 
 })();
 </script>
