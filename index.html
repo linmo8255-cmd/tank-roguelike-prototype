@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>坦克世界 · 肉鸽强化版（单文件）</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body { height:100%; margin:0; background:#111; color:#ddd; font-family:Arial,Helvetica,sans-serif; }
+    #game-container { width:100vw; height:100vh; overflow:hidden; position:relative; }
+    #hud { position: absolute; left:8px; top:8px; z-index:20; color:#fff; text-shadow:0 1px 0 #000; }
+    #hud div { margin:2px 0; }
+    #overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; z-index:30; pointer-events:none; }
+    .panel { background:rgba(10,10,10,0.92); border:1px solid #444; padding:12px; width:540px; color:#efe; pointer-events:auto; }
+    .shop-btn { display:inline-block; background:#237; color:#fff; padding:8px 10px; margin:6px; border-radius:6px; cursor:pointer; }
+    .shop-btn.disabled { background:#555; cursor:default; opacity:0.6; }
+    #game-over { text-align:center; }
+    button { font:inherit; }
+    .hpbar { width:200px; height:12px; background:#222; border:1px solid #000; display:inline-block; vertical-align:middle; margin-left:8px; }
+    .hpfill { height:100%; background:linear-gradient(90deg,#6aee6a,#2fa); width:100%; }
+    .inline { display:inline-block; vertical-align:middle; }
+    #tip { font-size:12px; color:#aaa; margin-top:8px; }
+    a { color:#8cf; }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+  <div id="hud">
+    <div><strong>坦克世界 · 肉鸽强化版</strong></div>
+    <div>移动：W A S D 或 箭头 &nbsp; 开火：空格 / 鼠标 左键（冷却）</div>
+    <div id="status">加载中...</div>
+    <div id="runinfo"></div>
+  </div>
+
+  <div id="overlay" style="display:none;">
+    <div class="panel" id="panel-content"></div>
+  </div>
+
+  <!-- Phaser 3 -->
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+
+<script>
+/* 单文件坦克世界 · 肉鸽强化版
+   - 子弹基础冷却 2000ms，可在商店降低（下限 500ms）
+   - 玩家有 HP、金币、伤害、速度；可拾取血包与金币；敌人掉落战利品
+   - 多种敌人：轻型、快速型、重型（不同 hp/速度/射速）
+   - 清除一层后进入商店（临时、该次运行生效）或立即跳层
+   - 地形（障碍）阻挡并销毁子弹
+   - 内置合成背景音乐（需首次交互启动）
+*/
+
+class MainScene extends Phaser.Scene {
+  constructor() { super({ key: 'MainScene' }); }
+
+  preload() {
+    this.createSimpleTextures();
+  }
+
+  create() {
+    // 基本参数
+    this.cameras.main.setBackgroundColor('#2b2b2b');
+    this.W = this.scale.width;
+    this.H = this.scale.height;
+    this.physics.world.setBounds(0,0,this.W,this.H);
+
+    // groups
+    this.terrain = this.physics.add.staticGroup();
+    this.bullets = this.physics.add.group();
+    this.enemies = this.physics.add.group();
+    this.loot = this.physics.add.group();
+
+    // player base stats (start of run)
+    this.runReset();
+
+    // create player
+    this.createPlayer();
+
+    // generate first floor
+    this.floor = 1;
+    this.generateMapAndEnemies();
+
+    // collisions
+    this.physics.add.collider(this.bullets, this.terrain, (b,t) => {
+      this.spawnBulletHit(b.x,b.y);
+      b.destroy();
+    });
+
+    this.physics.add.overlap(this.bullets, this.enemies, (b,e) => {
+      if (!b || !e) return;
+      // friendly bullets only (enemies have isEnemy)
+      if (b.isEnemy) return;
+      this.spawnBulletHit(b.x,b.y);
+      b.destroy();
+      e.hp -= this.player.damage;
+      if (e.hp <= 0) this.killEnemy(e);
+    });
+
+    this.physics.add.overlap(this.bullets, this.player.sprite, (b,p) => {
+      if (!b || !p) return;
+      if (b.isEnemy) {
+        this.spawnBulletHit(b.x,b.y);
+        b.destroy();
+        this.playerTakeDamage(1);
+      }
+    });
+
+    this.physics.add.collider(this.enemies, this.terrain);
+    this.physics.add.collider(this.player.sprite, this.terrain);
+
+    // player picks up loot
+    this.physics.add.overlap(this.player.sprite, this.loot, (p,l) => {
+      if (!l) return;
+      if (l.type === 'gold') {
+        this.player.gold += l.amount || 5;
+        l.destroy();
+      } else if (l.type === 'hp') {
+        this.player.hp = Math.min(this.player.maxHp, this.player.hp + (l.amount || 4));
+        l.destroy();
+      }
+      this.updateHUD();
+    });
+
+    // controls
+    this.cursors = this.input.keyboard.createCursorKeys();
+    this.keys = this.input.keyboard.addKeys('W,A,S,D,SPACE');
+    this.input.mouse.capture = true;
+
+    // UI elements
+    this.statusEl = document.getElementById('status');
+    this.runinfoEl = document.getElementById('runinfo');
+    this.overlay = document.getElementById('overlay');
+    this.panel = document.getElementById('panel-content');
+
+    // music
+    this.startMusic();
+
+    // helper: world bounds destroy bullets
+    this.physics.world.on('worldbounds', (body) => {
+      if (!body.gameObject) return;
+      const go = body.gameObject;
+      if (go && go.texture && go.texture.key === 'bullet') {
+        if (go.active) go.destroy();
+      }
+    });
+
+    // start time
+    this.startTime = this.time.now;
+    this.updateHUD();
+  }
+
+  runReset() {
+    // called at run start or after game over
+    this.player = {
+      sprite: null,
+      maxHp: 10,
+      hp: 10,
+      gold: 0,
+      damage: 2,
+      fireRate: 2000, // ms
+      speed: 160,
+      alive: true,
+    };
+    // temporary run upgrades (persist for this run)
+    this.upgrades = {
+      maxHp: 0,
+      damage: 0,
+      fireRateReduction: 0,
+      speed: 0
+    };
+  }
+
+  createSimpleTextures() {
+    const g = this.make.graphics({ add:false });
+    // player tank (green)
+    g.clear();
+    g.fillStyle(0x66dd66,1);
+    g.fillRect(0,0,44,28);
+    g.fillStyle(0x3a7,1);
+    g.fillRect(18,-10,8,18);
+    g.generateTexture('tank-player',44,28);
+    g.clear();
+
+    // enemy types
+    g.fillStyle(0xdd6666,1);
+    g.fillRect(0,0,36,20); // base
+    g.fillStyle(0x800,1);
+    g.fillRect(14,-6,8,12);
+    g.generateTexture('tank-enemy-basic',36,20);
+    g.clear();
+
+    g.fillStyle(0xffcc66,1);
+    g.fillRect(0,0,30,16);
+    g.fillStyle(0xaa6,1);
+    g.fillRect(10,-5,6,10);
+    g.generateTexture('tank-enemy-fast',30,16);
+    g.clear();
+
+    g.fillStyle(0x9966ff,1);
+    g.fillRect(0,0,54,30);
+    g.fillStyle(0x774,1);
+    g.fillRect(22,-8,10,16);
+    g.generateTexture('tank-enemy-heavy',54,30);
+    g.clear();
+
+    // bullet
+    g.fillStyle(0xffe066,1);
+    g.fillRect(0,0,10,5);
+    g.generateTexture('bullet',10,5);
+    g.clear();
+
+    // obstacle
+    g.fillStyle(0x888888,1);
+    g.fillRect(0,0,64,64);
+    g.generateTexture('obstacle',64,64);
+    g.clear();
+
+    // loot gold
+    g.fillStyle(0xffd54d,1);
+    g.fillCircle(8,8,8);
+    g.generateTexture('gold',16,16);
+    g.clear();
+
+    // loot hp
+    g.fillStyle(0xff6b6b,1);
+    g.fillRect(0,0,14,10);
+    g.generateTexture('hp',14,10);
+    g.clear();
+    g.destroy();
+  }
+
+  createPlayer() {
+    const x = this.W/2;
+    const y = this.H - 80;
+    const s = this.physics.add.sprite(x,y,'tank-player');
+    s.setCollideWorldBounds(true);
+    s.setDrag(800,800);
+    s.setDamping(true);
+    s.setMaxVelocity(300);
+    s.setSize(40,24,true);
+    this.player.sprite = s;
+    this.player.alive = true;
+    // ensure HUD updated
+    this.updateHUD();
+  }
+
+  generateMapAndEnemies() {
+    // clear old
+    this.terrain.clear(true,true);
+    this.enemies.clear(true,true);
+    this.loot.clear(true,true);
+
+    // generate obstacles (non-overlapping naive)
+    const count = Phaser.Math.Between(10,14);
+    for (let i=0;i<count;i++){
+      const w = Phaser.Math.Between(60,160);
+      const h = Phaser.Math.Between(40,120);
+      const x = Phaser.Math.Between(60, this.W-60);
+      const y = Phaser.Math.Between(60, this.H-180);
+      const ob = this.add.image(x,y,'obstacle').setDisplaySize(w,h);
+      this.terrain.add(ob);
+    }
+
+    // enemies count scales with floor
+    const base = Math.min(8, 2 + Math.floor(this.floor * 0.8));
+    const extra = Phaser.Math.Between(0,2);
+    const enemyCount = base + extra;
+    for (let i=0;i<enemyCount;i++){
+      const ex = Phaser.Math.Between(60, this.W-60);
+      const ey = Phaser.Math.Between(60, Math.max(120, this.H/2));
+      // choose type by probability
+      const r = Math.random();
+      let e;
+      if (r < 0.55) {
+        e = this.makeEnemy(ex,ey,'basic');
+      } else if (r < 0.85) {
+        e = this.makeEnemy(ex,ey,'fast');
+      } else {
+        e = this.makeEnemy(ex,ey,'heavy');
+      }
+      this.enemies.add(e);
+    }
+
+    // small chance to spawn some free loot
+    if (Math.random() < 0.35) this.spawnLoot(Phaser.Math.Between(100,this.W-100), Phaser.Math.Between(100,this.H-200), 'gold', 8);
+  }
+
+  makeEnemy(x,y,type) {
+    let spriteKey='tank-enemy-basic', hp=3, speed=40, shotInterval=2000, color=null, sizeScale=1;
+    if (type === 'fast') { spriteKey='tank-enemy-fast'; hp=1; speed=120; shotInterval=2200; sizeScale=1; }
+    if (type === 'heavy') { spriteKey='tank-enemy-heavy'; hp=6; speed=30; shotInterval=2800; sizeScale=1.0; }
+    const e = this.physics.add.sprite(x,y,spriteKey);
+    e.type = type;
+    e.hp = hp + Math.floor(this.floor/2); // scale hp by floor
+    e.maxHp = e.hp;
+    e.setCollideWorldBounds(true);
+    e.setBounce(1);
+    const vx = Phaser.Math.Between(-speed, speed);
+    const vy = Phaser.Math.Between(-speed, speed);
+    e.setVelocity(vx, vy);
+    e.lastShot = 0;
+    e.shotInterval = Math.max(700, shotInterval - this.floor*40); // enemy becomes slightly faster each floor
+    e.speed = speed;
+    e.setData('sizeScale', sizeScale);
+    e.displayWidth *= sizeScale;
+    e.displayHeight *= sizeScale;
+    return e;
+  }
+
+  update(time, delta) {
+    if (!this.player || !this.player.alive) return;
+
+    // controls
+    const p = this.player.sprite;
+    let vx=0, vy=0;
+    if (this.cursors.left.isDown || this.keys.A.isDown) vx = -1;
+    if (this.cursors.right.isDown || this.keys.D.isDown) vx = 1;
+    if (this.cursors.up.isDown || this.keys.W.isDown) vy = -1;
+    if (this.cursors.down.isDown || this.keys.S.isDown) vy = 1;
+    const mag = Math.hypot(vx,vy) || 1;
+    const sp = this.player.speed + (this.upgrades.speed || 0);
+    p.setVelocity((vx/mag) * sp, (vy/mag) * sp);
+
+    // rotate to pointer
+    const pointer = this.input.activePointer;
+    const angle = Phaser.Math.Angle.Between(p.x, p.y, pointer.worldX, pointer.worldY);
+    p.rotation = angle;
+
+    // fire with cooldown
+    const now = time;
+    const effectiveFireRate = Math.max(500, this.player.fireRate - (this.upgrades.fireRateReduction || 0));
+    if ((Phaser.Input.Keyboard.JustDown(this.keys.SPACE) || (this.input.activePointer.isDown && this.input.activePointer.leftButtonDown()))) {
+      if (now - (this.lastFire || -9999) >= effectiveFireRate) {
+        this.fireBullet(p.x, p.y, angle, false);
+        this.lastFire = now;
+      }
+    }
+
+    // enemies AI: simple pursuit and random movement
+    this.enemies.getChildren().forEach(e => {
+      if (!e.active) return;
+      // simple seek behavior
+      const ang = Phaser.Math.Angle.Between(e.x, e.y, p.x, p.y);
+      // occasionally change velocity vector
+      if (Phaser.Math.Between(0,100) < 3) {
+        const vx = Phaser.Math.Between(-e.speed, e.speed);
+        const vy = Phaser.Math.Between(-e.speed, e.speed);
+        e.setVelocity(vx, vy);
+      }
+      // aim at player and sometimes shoot
+      if (now - e.lastShot > e.shotInterval) {
+        const dx = p.x - e.x, dy = p.y - e.y;
+        const ang2 = Math.atan2(dy,dx);
+        this.fireEnemyBullet(e.x, e.y, ang2);
+        e.lastShot = now;
+      }
+    });
+
+    // update HUD
+    this.updateHUD();
+
+    // floor cleared -> open shop
+    if (this.enemies.countActive(true) === 0 && !this.inShop) {
+      this.openShop();
+    }
+  }
+
+  fireBullet(x,y,angle,isEnemy) {
+    const b = this.physics.add.image(x + Math.cos(angle)*28, y + Math.sin(angle)*28, 'bullet');
+    b.setRotation(angle);
+    const speed = 520;
+    b.setVelocity(Math.cos(angle)*speed, Math.sin(angle)*speed);
+    b.isEnemy = !!isEnemy;
+    b.body.setAllowGravity(false);
+    b.setCollideWorldBounds(true);
+    b.body.onWorldBounds = true;
+    // store damage
+    b.damage = this.player.damage + (this.upgrades.damage || 0);
+    this.bullets.add(b);
+    // play small muzzle effect
+    this.tweens.add({targets:b, alpha: {from:0.6,to:1}, duration:100, yoyo:false, repeat:0});
+  }
+
+  fireEnemyBullet(x,y,angle) {
+    const b = this.physics.add.image(x + Math.cos(angle)*22, y + Math.sin(angle)*22, 'bullet');
+    b.setRotation(angle);
+    const speed = 380;
+    b.setVelocity(Math.cos(angle)*speed, Math.sin(angle)*speed);
+    b.isEnemy = true;
+    b.body.setAllowGravity(false);
+    b.setCollideWorldBounds(true);
+    b.body.onWorldBounds = true;
+    b.damage = 1;
+    this.bullets.add(b);
+  }
+
+  killEnemy(e) {
+    // spawn loot
+    const goldAmount = Phaser.Math.Between(3, 8) + Math.floor(this.floor/2);
+    this.spawnLoot(e.x, e.y, 'gold', goldAmount);
+    // small chance to drop hp pack
+    if (Math.random() < 0.25) this.spawnLoot(e.x + Phaser.Math.Between(-12,12), e.y + Phaser.Math.Between(-12,12), 'hp', Phaser.Math.Between(3,6));
+    // explosion effect (simple)
+    this.add.tween({targets:e, alpha:{from:1,to:0}, scale:{from:1,to:1.2}, duration:250, onComplete:()=>{ e.destroy(); }});
+    this.updateHUD();
+  }
+
+  spawnLoot(x,y,type,amount) {
+    const key = (type === 'gold') ? 'gold' : 'hp';
+    const s = this.physics.add.image(x,y,key);
+    s.type = type;
+    s.amount = amount || 5;
+    s.setVelocity(Phaser.Math.Between(-30,30), Phaser.Math.Between(-30,30));
+    s.setBounce(0.6);
+    s.setCollideWorldBounds(true);
+    this.loot.add(s);
+  }
+
+  spawnBulletHit(x,y) {
+    const p = this.add.particles('bullet');
+    const emitter = p.createEmitter({ x:x, y:y, speed:{ min: 10, max: 120 }, scale:{ start:0.5, end:0 }, lifespan:300, quantity:6 });
+    this.time.delayedCall(250, ()=>{ p.destroy(); });
+  }
+
+  playerTakeDamage(amount) {
+    this.player.hp -= amount;
+    if (this.player.hp <= 0) {
+      this.playerDie();
+    } else {
+      // flash
+      this.tweens.add({targets:this.player.sprite, tint: { from: 0xffffff, to: 0xff6666 }, duration:100, yoyo:true, repeat:0, onComplete: t=>{ this.player.sprite.clearTint(); }});
+    }
+    this.updateHUD();
+  }
+
+  playerDie() {
+    this.player.alive = false;
+    if (this.player.sprite) this.player.sprite.destroy();
+    // show game over panel
+    this.showPanel(this.gameOverPanel());
+  }
+
+  updateHUD() {
+    if (!this.player) return;
+    // hp bar
+    const hpPerc = Math.max(0, this.player.hp) / this.player.maxHp;
+    this.statusEl.innerHTML = `地形阻挡子弹 · 层数: ${this.floor} · 敌人: ${this.enemies.countActive(true)} · 金币: ${this.player.gold} · 冷却: ${Math.ceil(Math.max(0, (Math.max(500,this.player.fireRate - (this.upgrades.fireRateReduction||0)))/1000))}s`;
+    // runinfo (HP & bars)
+    const hpFillW = Math.round(200 * hpPerc);
+    this.runinfoEl.innerHTML = `HP: ${this.player.hp}/${this.player.maxHp} &nbsp; <span class="inline hpbar"><span class="hpfill" style="width:${hpFillW}px"></span></span> &nbsp; DMG: ${this.player.damage + (this.upgrades.damage||0)} &nbsp; SPD: ${this.player.speed + (this.upgrades.speed||0)}`;
+  }
+
+  openShop() {
+    this.inShop = true;
+    this.overlay.style.display = 'flex';
+    this.panel.innerHTML = '';
+    const title = document.createElement('div');
+    title.innerHTML = `<h2 style="margin:4px 0 8px 0; color:#ffd">商店 — 第 ${this.floor} 层 清理奖励</h2>`;
+    this.panel.appendChild(title);
+
+    const info = document.createElement('div');
+    info.innerHTML = `<div style="color:#9f9">当前金币： <strong>${this.player.gold}</strong></div><div id="shop-msg" style="margin-top:6px;color:#ccc;font-size:13px">选择一项临时升级（对本次运行生效）。按 "跳过" 继续下一层。</div>`;
+    this.panel.appendChild(info);
+
+    // shop items
+    const items = [
+      { id:'hp', title:'+Max HP', desc:'永久提高玩家最大生命 (+4)', cost: 12, apply: ()=>{ this.player.maxHp += 4; this.player.hp += 4; } },
+      { id:'heal', title:'立即回复', desc:'立刻恢复 6 点生命', cost: 8, apply: ()=>{ this.player.hp = Math.min(this.player.maxHp, this.player.hp + 6); } },
+      { id:'dmg', title:'+伤害', desc:'子弹伤害 +1', cost: 10, apply: ()=>{ this.upgrades.damage = (this.upgrades.damage||0) + 1; } },
+      { id:'firerate', title:'减少冷却', desc:'射速提升（冷却 -400ms，最低 500ms）', cost: 14, apply: ()=>{ this.upgrades.fireRateReduction = (this.upgrades.fireRateReduction||0) + 400; } },
+      { id:'speed', title:'移动速度', desc:'移动速度 +30', cost: 9, apply: ()=>{ this.upgrades.speed = (this.upgrades.speed||0) + 30; } },
+      { id:'gold', title:'小额金钱', desc:'获得 +10 金币', cost: 0, apply: ()=>{ this.player.gold += 10; } }
+    ];
+
+    const list = document.createElement('div');
+    items.forEach(it => {
+      const btn = document.createElement('button');
+      btn.className = 'shop-btn';
+      btn.innerHTML = `<strong>${it.title}</strong><div style="font-size:12px;color:#ddd">${it.desc}</div><div style="font-size:12px;margin-top:4px">花费： ${it.cost} 金币</div>`;
+      if (this.player.gold < it.cost) btn.classList.add('disabled');
+      btn.onclick = () => {
+        if (this.player.gold < it.cost) return;
+        // buy
+        this.player.gold -= it.cost;
+        it.apply();
+        this.closeShopAndNextFloor();
+      };
+      list.appendChild(btn);
+    });
+    this.panel.appendChild(list);
+
+    const skipRow = document.createElement('div');
+    skipRow.style.marginTop = '12px';
+    const skipBtn = document.createElement('button');
+    skipBtn.textContent = '跳过（不购买，进入下一层）';
+    skipBtn.onclick = ()=> this.closeShopAndNextFloor();
+    skipRow.appendChild(skipBtn);
+
+    const restartBtn = document.createElement('button');
+    restartBtn.textContent = '结束运行（放弃当前进度，重新开始）';
+    restartBtn.style.marginLeft = '12px';
+    restartBtn.onclick = ()=> { this.overlay.style.display='none'; this.inShop=false; this.resetRun(); };
+    skipRow.appendChild(restartBtn);
+
+    this.panel.appendChild(skipRow);
+
+    // also allow time-limited auto proceed after 18 seconds
+    const timerNote = document.createElement('div');
+    timerNote.id = 'shop-timer';
+    timerNote.style.marginTop='10px';
+    timerNote.style.fontSize='12px';
+    timerNote.style.color='#aaa';
+    this.panel.appendChild(timerNote);
+
+    let countdown = 18;
+    this.panel._shopInterval = setInterval(()=> {
+      timerNote.textContent = `自动继续倒计时： ${countdown}s`;
+      countdown--;
+      if (countdown < 0) {
+        clearInterval(this.panel._shopInterval);
+        if (this.inShop) this.closeShopAndNextFloor();
+      }
+    }, 1000);
+  }
+
+  closeShopAndNextFloor() {
+    // close shop
+    if (this.panel._shopInterval) clearInterval(this.panel._shopInterval);
+    this.overlay.style.display = 'none';
+    this.inShop = false;
+    // go to next floor: increment floor, regenerate map & enemies, but keep player position and stats
+    this.floor++;
+    // heal a bit on floor up
+    this.player.hp = Math.min(this.player.maxHp, this.player.hp + 3);
+    // regenerate map & enemies
+    this.generateMapAndEnemies();
+    // ensure player exists
+    if (!this.player.sprite || !this.player.sprite.body) {
+      this.createPlayer();
+    }
+    this.updateHUD();
+  }
+
+  showPanel(html) {
+    this.overlay.style.display = 'flex';
+    this.panel.innerHTML = '';
+    this.panel.appendChild(html);
+  }
+
+  gameOverPanel() {
+    const wrap = document.createElement('div');
+    wrap.id = 'game-over';
+    wrap.innerHTML = `<h2 style="color:#f66;margin:6px 0">你已被摧毁</h2>
+      <p style="color:#ccc">存活层数: <strong>${this.floor}</strong> · 金币: <strong>${this.player.gold}</strong></p>`;
+    const btn = document.createElement('button');
+    btn.textContent = '重新开始';
+    btn.onclick = ()=>{ this.overlay.style.display='none'; this.resetRun(); };
+    wrap.appendChild(btn);
+    const exit = document.createElement('button');
+    exit.textContent = '关闭面板';
+    exit.style.marginLeft='8px';
+    exit.onclick = ()=>{ this.overlay.style.display='none'; };
+    wrap.appendChild(exit);
+    return wrap;
+  }
+
+  resetRun() {
+    // reset run state and start at floor 1
+    if (this.player && this.player.sprite) { try { this.player.sprite.destroy(); } catch(e){} }
+    this.runReset();
+    this.floor = 1;
+    this.createPlayer();
+    this.generateMapAndEnemies();
+    this.updateHUD();
+  }
+
+  // background music (slightly richer)
+  startMusic() {
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioContext();
+      const master = ctx.createGain();
+      master.gain.value = 0.08;
+      master.connect(ctx.destination);
+
+      const now = () => ctx.currentTime;
+      const scheduleNote = (t, freq, dur, type='sine', vol=0.08) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = type; o.frequency.value = freq;
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(vol, t+0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+        o.connect(g); g.connect(master);
+        o.start(t); o.stop(t+dur+0.05);
+      };
+
+      // simple arpeggio + pad loop
+      let start = ctx.currentTime + 0.1;
+      const loop = () => {
+        const t0 = start;
+        // slow pad
+        scheduleNote(t0, 110, 4.0, 'sine', 0.06);
+        scheduleNote(t0+0.6, 146.83, 3.6, 'sine', 0.045);
+        // arpeggio
+        const arp = [261.63, 329.63, 392.00, 493.88];
+        arp.forEach((f,i)=> scheduleNote(t0 + i*0.5, f*0.5, 0.9, 'triangle', 0.07));
+        // soft metronome percussive click
+        const perc = (t, vol=0.04) => {
+          const b = ctx.createOscillator();
+          const g2 = ctx.createGain();
+          b.type='square'; b.frequency.value = 200;
+          g2.gain.setValueAtTime(vol, t);
+          g2.gain.exponentialRampToValueAtTime(0.0001, t+0.06);
+          b.connect(g2); g2.connect(master);
+          b.start(t); b.stop(t+0.07);
+        };
+        perc(t0); perc(t0+1.0); perc(t0+2.0); perc(t0+3.0);
+        start += 4.0;
+        setTimeout(loop, 4000);
+      };
+
+      const tryStart = () => {
+        if (ctx.state === 'suspended') {
+          ctx.resume().then(()=> loop());
+        } else loop();
+        window.removeEventListener('pointerdown', tryStart);
+        window.removeEventListener('keydown', tryStart);
+      };
+
+      window.addEventListener('pointerdown', tryStart);
+      window.addEventListener('keydown', tryStart);
+
+      // hint in HUD
+      const st = document.getElementById('status');
+      if (st) st.innerText += ' | 点击或按键以启动背景音乐';
+    } catch (e) {
+      console.warn('WebAudio 异常：', e);
+    }
+  }
+
+} // end MainScene
+
+// Phaser config
+const config = {
+  type: Phaser.AUTO,
+  parent: 'game-container',
+  width: 980,
+  height: 640,
+  backgroundColor: '#222',
+  physics: {
+    default: 'arcade',
+    arcade: { debug:false, gravity:{y:0} }
+  },
+  scene: [ MainScene ],
+  scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH }
+};
+
+window.addEventListener('load', ()=> {
+  const game = new Phaser.Game(config);
+});
+</script>
+</body>
+</html>
